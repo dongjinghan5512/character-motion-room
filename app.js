@@ -9,7 +9,7 @@ const requests=new Map();
 function resource(url,script=false) {
   if(!requests.has(url)) {
     const job=script ? new Promise((resolve,reject)=>{
-      const s=document.createElement('script');s.src=url;
+      const s=document.createElement('script');s.src=url+'?v=playback-2';
       s.onload=resolve;s.onerror=()=>{s.remove();reject(Error('文件加载失败'));};document.head.append(s);
     }) : fetch(url).then(r=>{if(!r.ok) throw Error('文件加载失败');return r.json();});
     requests.set(url,job.catch(e=>{requests.delete(url);throw e;}));

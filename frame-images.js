@@ -1,41 +1,125 @@
 'use strict';
-window.openMotionAnimation=async function(meta,signal){
-  const slow=navigator.connection?.saveData||/2g/.test(navigator.connection?.effectiveType||'');
-  if(slow&&meta.low&&!meta.lowRange)return makeMotionAnimation({...meta,url:meta.low,range:null,low:null},signal);
-  if(!meta.lowRange||!meta.low)return makeMotionAnimation(meta,signal);
-  const quick={...meta,url:meta.low,width:85,height:184,range:meta.lowRange,low:null};
-  if(slow)return makeMotionAnimation(quick,signal);
-  let high;
-  const sharp=()=>high??=makeMotionAnimation(meta,signal);
-  let timer;
-  const delayed=new Promise((resolve,reject)=>{
-    timer=setTimeout(()=>{if(!signal.aborted)sharp().then(resolve,reject);else reject(new DOMException('Aborted','AbortError'));},250);
+function drawWithin(layer,index,signal,milliseconds){
+  checkPlaybackSignal(signal);
+  return new Promise((resolve,reject)=>{
+    const clear=()=>{clearTimeout(timer);signal.removeEventListener('abort',cancel);};
+    const cancel=()=>{clear();reject(new DOMException('录屏已关闭','AbortError'));};
+    const timer=setTimeout(()=>{clear();reject(Error('读取所选帧超时'));},milliseconds);
+    signal.addEventListener('abort',cancel,{once:true});
+    layer.show(index).then(()=>{clear();resolve();},error=>{clear();reject(error);});
   });
-  let layer;
-  try{layer=await Promise.any([makeMotionAnimation(quick,signal),delayed]);}finally{clearTimeout(timer);}
-  if(layer.element.width===meta.width)return layer;
-  const canvas=document.createElement('canvas');canvas.width=meta.width;canvas.height=meta.height;
-  canvas.setAttribute('aria-label','逐帧角色动画');
-  const ctx=canvas.getContext('2d');let latest=0,selected=-1,upgrading=false;
-  const draw=(img)=>{
+}
+window.openMotionAnimation=async function(meta,signal,onStatus=()=>{}){
+  checkPlaybackSignal(signal);
+  const hosts=recordingRoutes(meta.url);
+  const canvas=document.createElement('canvas');
+  canvas.width=meta.width;canvas.height=meta.height;canvas.setAttribute('aria-label','逐帧角色动画');
+  const ctx=canvas.getContext('2d');
+  const delays=Array.from(atob(meta.delays),c=>c.charCodeAt(0)*10);
+  let ms=0;
+  const points=delays.map(delay=>{const t=ms;ms+=delay;return t/1000;});
+  let wanted=0;
+  while(wanted+1<points.length&&points[wanted+1]<=(meta.window?.[0]||0)+0.000001)wanted++;
+  let active=null,replacement=null,sequence=0;
+  const draw=(layer)=>{
+    const img=layer.element;
     ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);
     canvas.dataset.definition=img.width===meta.width?'full':'preview';
-    canvas.title=img.width===meta.width?'原始录屏画质':'快速预览，正在读取原始画质';
+    canvas.title=img.width===meta.width?'原始录屏画质':'快速预览';
   };
-  const player={element:canvas,points:layer.points,duration:layer.duration,async show(i){
-    const n=++latest;selected=i;const pick=layer;
-    await pick.show(i);
-    if(n!==latest||signal.aborted||pick!==layer)return;
-    draw(pick.element);
-    if(!upgrading&&pick.element.width!==meta.width){
-      upgrading=true;
-      sharp().then(async next=>{
-        if(signal.aborted)return;
-        layer=next;
-        if(selected>=0)await player.show(selected);
-      }).catch(()=>{});
+  async function openOnHost(host,index,budgetMs){
+    const controller=new AbortController();
+    const stop=()=>controller.abort();
+    signal.addEventListener('abort',stop,{once:true});
+    const close=()=>{signal.removeEventListener('abort',stop);stop();};
+    let rejectAbort;
+    const interrupted=new Promise((_,reject)=>{rejectAbort=()=>reject(new DOMException('录屏线路未就绪','AbortError'));});
+    controller.signal.addEventListener('abort',rejectAbort,{once:true});
+    const timer=setTimeout(stop,budgetMs);
+    const high={...meta,url:recordingOnHost(meta.url,host),low:null};
+    const smallWidth=Math.min(85,meta.width);
+    const small=meta.low?{...meta,url:recordingOnHost(meta.low,host),width:smallWidth,height:Math.round(meta.height*smallWidth/meta.width),range:meta.lowRange||null,low:null}:null;
+    const ready=async variant=>{
+      checkPlaybackSignal(controller.signal);
+      const layer=await makeMotionAnimation(variant,controller.signal);
+      await layer.show(index);
+      checkPlaybackSignal(controller.signal);
+      return layer;
+    };
+    const slow=navigator.connection?.saveData||/2g/.test(navigator.connection?.effectiveType||'');
+    let stagger;
+    async function pick(){
+      if(!small)return {layer:await ready(high)};
+      if(slow)return {layer:await ready(small).catch(()=>ready(high))};
+      if(!meta.lowRange)return {layer:await ready(high).catch(()=>ready(small))};
+      const quick=ready(small);
+      let full;
+      const sharp=()=>full??=ready(high);
+      const delayed=new Promise((resolve,reject)=>{stagger=setTimeout(()=>sharp().then(resolve,reject),250);});
+      const layer=await Promise.race([quick.catch(sharp),delayed.catch(()=>quick)]);
+      return {layer,promote:layer.element.width<meta.width?sharp:null};
     }
-  }};
+    try{
+      checkPlaybackSignal(signal);
+      const result=await Promise.race([pick(),interrupted]);
+      checkPlaybackSignal(controller.signal);
+      return {...result,host,close};
+    }catch(error){close();throw error;}
+    finally{clearTimeout(timer);clearTimeout(stagger);controller.signal.removeEventListener('abort',rejectAbort);}
+  }
+  async function connect(index,options){
+    for(let n=0;n<options.length;n++){
+      checkPlaybackSignal(signal);
+      if(n>0||active)onStatus('正在切换录屏线路，保留当前帧…');
+      try{
+        const source=await openOnHost(options[n],index,n===options.length-1?13500:(meta.range?4500:6500));
+        if(recordingHosts.includes(source.host))lastRecordingHost=source.host;
+        return source;
+      }catch{checkPlaybackSignal(signal);}
+    }
+    throw Error('当前网络未能读取这段逐帧录屏。');
+  }
+  function activate(source){
+    active?.close();active=source;
+    if(!source.promote)return;
+    // Keep the current rendition usable until the sharper one actually draws
+    // the selected frame, including when the viewer is paused.
+    source.promote().then(layer=>{
+      if(active!==source||signal.aborted)return;
+      source.sharper=layer;
+      player.show(wanted).catch(()=>{});
+    }).catch(()=>{});
+  }
+  async function show(index){
+    const render=++sequence;wanted=index;
+    let source=active;
+    const sharper=source.sharper;
+    if(sharper){
+      try{
+        await drawWithin(sharper,index,signal,3500);
+        if(signal.aborted||render!==sequence||active!==source)return;
+        source.layer=sharper;source.sharper=null;
+        draw(sharper);return;
+      }catch{checkPlaybackSignal(signal);if(source.sharper===sharper)source.sharper=null;}
+    }
+    try{await drawWithin(source.layer,index,signal,7500);}
+    catch(error){
+      checkPlaybackSignal(signal);
+      if(render!==sequence)return;
+      if(!replacement){
+        const others=hosts.filter(h=>h!==source.host);
+        replacement=connect(index,others.length?others:[source.host]).then(activate).finally(()=>{replacement=null;});
+      }
+      await replacement;
+      if(render!==sequence||signal.aborted)return;
+      source=active;await drawWithin(source.layer,index,signal,9500);
+      onStatus('已切换录屏线路，可继续逐帧查看。');
+    }
+    if(!signal.aborted&&render===sequence&&active===source)draw(source.layer);
+  }
+  const player={element:canvas,points,duration:ms/1000,show};
+  const opened=await connect(wanted,hosts);
+  activate(opened);draw(opened.layer);
   return player;
 };
 async function makeMotionAnimation(meta,signal){
@@ -44,9 +128,6 @@ async function makeMotionAnimation(meta,signal){
   canvas.dataset.definition='full';
   canvas.setAttribute('aria-label','逐帧角色动画');
   const ctx=canvas.getContext('2d');
-  const delays=Array.from(atob(meta.delays),c=>c.charCodeAt(0)*10);
-  let clock=0;
-  const points=delays.map(d=>{const start=clock;clock+=d;return start/1000;});
   const fetchBytes=async (url,range)=>{
     const r=await fetch(url,{signal,credentials:'omit',headers:range?{Range:'bytes='+range.join('-')} : {}});
     if(!r.ok) throw Error('录屏源暂时没有响应');
@@ -59,20 +140,31 @@ async function makeMotionAnimation(meta,signal){
   const put32=(b,i,x)=>new DataView(b.buffer,b.byteOffset,b.byteLength).setUint32(i,x,true);
   const fixSize=b=>{put32(b,4,b.length-8);return b;};
   const decoders=new Set();
+  signal.addEventListener('abort',()=>{for(const d of decoders){try{d.close();}catch{}}decoders.clear();},{once:true});
   async function makeDecoder(b){
-    signal.throwIfAborted();
+    checkPlaybackSignal(signal);
     const webp=head(b)==='RIFF'&&head(b,8)==='WEBP';
     if(!webp&&head(b).slice(0,3)!=='GIF')throw Error('录屏格式无法识别');
+    let canvasReader;
+    const fallback=async i=>{
+      if(!webp) await resource('vendor/gif-reader.js',true);
+      checkPlaybackSignal(signal);
+      if(!canvasReader)canvasReader=makeCanvasDecoder(b,webp);
+      return canvasReader(i);
+    };
     if(window.ImageDecoder){
       let d;
       try{
         d=new ImageDecoder({type:webp?'image/webp':'image/gif',data:b});
-        await d.tracks.ready;signal.throwIfAborted();decoders.add(d);
-        return async i=>{const {image}=await d.decode({frameIndex:i});return image;};
-      } catch(e){d?.close();signal.throwIfAborted();}
+        await d.tracks.ready;checkPlaybackSignal(signal);decoders.add(d);
+        return async i=>{
+          if(d)try{return (await d.decode({frameIndex:i})).image;}
+          catch{checkPlaybackSignal(signal);decoders.delete(d);d.close();d=null;}
+          return fallback(i);
+        };
+      } catch(e){d?.close();checkPlaybackSignal(signal);}
     }
-    if(!webp) await resource('vendor/gif-reader.js',true);
-    return makeCanvasDecoder(b,webp);
+    return fallback;
   }
   function makeCanvasDecoder(b,webp){
     const screen=document.createElement('canvas');
@@ -102,14 +194,14 @@ async function makeMotionAnimation(meta,signal){
       vp[8]=16;for(let k=0;k<3;k++){vp[12+k]=((f.w-1) >>> (8*k))&255;vp[15+k]=((f.h-1) >>> (8*k))&255;}
       const b=fixSize(combine(letters('RIFF    WEBP'),vp,f.payload));
       const blob=new Blob([b],{type:'image/webp'});
-      if(window.createImageBitmap) return createImageBitmap(blob);
+      if(window.createImageBitmap)try{return await createImageBitmap(blob);}catch{checkPlaybackSignal(signal);}
       const img=new Image(),url=URL.createObjectURL(blob);try{img.src=url;await img.decode();return img;}finally{URL.revokeObjectURL(url);}
     }
     let last=-1,backup;
     return async index=>{
       if(index<last){c.clearRect(0,0,w,h);last=-1;backup=null;}
       for(let j=last+1;j<=index;j++){
-        signal.throwIfAborted();
+        checkPlaybackSignal(signal);
         const prior=frames[j-1],f=frames[j];
         if(prior?.dispose===2)c.clearRect(prior.x,prior.y,prior.w,prior.h);
         if(prior?.dispose===3&&backup)c.putImageData(backup,0,0);
@@ -131,20 +223,19 @@ async function makeMotionAnimation(meta,signal){
     let decoder;
     try{
       decoder=new ImageDecoder({type,data:res.body});
-      await decoder.tracks.ready;signal.throwIfAborted();decoders.add(decoder);
-      return async i=>(await decoder.decode({frameIndex:i})).image;
-    }catch(e){decoder?.close();signal.throwIfAborted();return makeDecoder(await fetchBytes(url));}
+      await decoder.tracks.ready;checkPlaybackSignal(signal);decoders.add(decoder);
+      let fallback;
+      return async i=>{
+        if(decoder)try{return (await decoder.decode({frameIndex:i})).image;}
+        catch{checkPlaybackSignal(signal);decoders.delete(decoder);decoder.close();decoder=null;}
+        if(!fallback)fallback=makeDecoder(await fetchBytes(url));
+        return (await fallback)(i);
+      };
+    }catch(e){decoder?.close();checkPlaybackSignal(signal);return makeDecoder(await fetchBytes(url));}
   }
-  let full,tail,front,range=meta.range,quick=meta.low,origin=0;
-  const fullDecoder=()=>full??=(async()=>{
-    try{return await wholeSource(meta.url);}
-    catch(e){
-      if(!quick||signal.aborted)throw e;
-      return await wholeSource(quick);
-    }
-  })();
+  let full,tail,front,range=meta.range,origin=0;
   if(range){
-    const [h,start,split,end,key,target]=range;
+    const [h,start,split,end,key]=range;
     try{
       const [prefix,piece]=await Promise.all([fetchBytes(meta.url,[0,h-1]),fetchBytes(meta.url,[start,split-1])]);
       if(head(prefix)!=='RIFF'||head(piece)!=='ANMF')throw Error('分段格式已改变');
@@ -153,23 +244,28 @@ async function makeMotionAnimation(meta,signal){
         tail=()=>full??=fetchBytes(meta.url,[split,end-1]).then(last=>{
           if(head(last)!=='ANMF')throw Error('分段格式已改变');
           return makeDecoder(fixSize(combine(prefix,piece,last)));
-        }).catch(async e=>{
-          signal.throwIfAborted();
-          const decode=await makeDecoder(await fetchBytes(meta.url));
-          return i=>decode(i+key);
         });
       }
-    } catch(e){signal.throwIfAborted();range=null;origin=0;front=await fullDecoder();}
-  }else front=await fullDecoder();
-  let revision=0,chain=Promise.resolve();
-  signal.addEventListener('abort',()=>{for(const d of decoders){try{d.close();}catch{}}decoders.clear();},{once:true});
-  return {element:canvas,points,duration:clock/1000,async show(i){
+    } catch(e){checkPlaybackSignal(signal);range=null;origin=0;front=await wholeSource(meta.url);}
+  }else front=await wholeSource(meta.url);
+  let revision=0,displayed=-1,chain=Promise.resolve();
+  return {element:canvas,async show(i){
     const request=++revision;
     const draw=async()=>{
-      if(request!==revision||signal.aborted)return;
-      const decode=range&&i>range[5]&&tail?await tail():front;
-      const img=await decode(i-origin);
-      if(!signal.aborted&&request===revision){ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);}
+      if(request!==revision||signal.aborted||displayed===i)return;
+      let img;
+      try{
+        const decode=range&&i>range[5]&&tail?await tail():front;
+        img=await decode(i-origin);
+      }catch(error){
+        checkPlaybackSignal(signal);
+        if(!range)throw error;
+        // A CDN can return valid chunks from a newer encoding whose offsets
+        // no longer match the saved index. Decode its whole recording instead.
+        range=null;origin=0;tail=null;
+        front=await wholeSource(meta.url);img=await front(i);
+      }
+      if(!signal.aborted&&request===revision){ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);displayed=i;}
       img.close?.();
       if(range&&tail&&!full&&!signal.aborted)tail().catch(()=>{});
     };

@@ -1,10 +1,24 @@
 'use strict';
+function checkPlaybackSignal(signal){
+  if(signal.aborted)throw new DOMException('录屏已关闭','AbortError');
+}
+const recordingHosts=['static.wikia.nocookie.net','vignette.wikia.nocookie.net','images.wikia.nocookie.net'];
+let lastRecordingHost='';
+function recordingRoutes(url){
+  const origin=new URL(url).hostname;
+  return recordingHosts.includes(origin)?[...new Set([lastRecordingHost||origin,...recordingHosts])]:[origin];
+}
+function recordingOnHost(url,host){
+  const target=new URL(url);
+  if(recordingHosts.includes(target.hostname))target.hostname=host;
+  return target.href;
+}
 window.motionPlayer=(()=>{
   const box=$('player-box'),deck=$('frame-deck'),seek=$('frame-seek'),notice=$('frame-notice');
   const slider=$('frame-rate'),playButton=$('frame-play'),walkButton=$('frame-walk');
   let item,record,archive,session,mode,source,first,last,frame,playMode='',rate=1,loop=true;
   let raf=0,callback=0,revision=0,drawSequence=0,originClock=0,originTime=0;
-  let capture=null,pendingCapture=0,local=null;
+  let capture=null,pendingCapture=0,local=null,archiveReturn=null;
   const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
   function indexAt(t,points){
     let lo=0,hi=points.length;
@@ -44,7 +58,7 @@ window.motionPlayer=(()=>{
   function close(){
     stopCapture();stopSource();
     if(local)URL.revokeObjectURL(local.url);
-    item=null;record=null;local=null;mode='';notice.textContent='';
+    item=null;record=null;local=null;archiveReturn=null;mode='';notice.textContent='';
     $('capture-save').hidden=true;$('capture-save').removeAttribute('href');
     $('local-file').value='';
   }
@@ -53,24 +67,51 @@ window.motionPlayer=(()=>{
     const link=$('source');link.hidden=!url;if(url)link.href=url;
     const license=$('license');license.hidden=!lic;if(lic)license.href=lic;
   }
-  function showArchive(){
+  function showArchive(reason=''){
     if(!item?.bv)return;
     stopSource();mode='archive';archive();
     $('viewer-range').textContent='原合集 '+range(item);$('viewer-note').textContent=item.note;$('viewer-title').textContent=label(item);
     sourceCredit(item.by+' · 哔哩哔哩 P'+item.p,'https://www.bilibili.com/video/'+item.bv+'/?p='+item.p+'&t='+item.s);
-    $('take-source').hidden=!record&&!local;$('take-source').textContent=local?'返回本地录屏':'返回逐帧录屏';
-    notice.textContent='原合集使用平台播放器。打开自己的录屏后，可以在这里逐帧查看。';
+    archiveReturn=reason?record:(local||record);
+    $('take-source').hidden=!archiveReturn;$('take-source').textContent=reason?'重试逐帧录屏':local?'返回本地录屏':'返回逐帧录屏';
+    notice.textContent=reason||'原合集使用平台播放器。打开自己的录屏后，可以在这里逐帧查看。';
+  }
+  async function continuousImage(meta){
+    // An image can still play in browsers which cannot decode the source
+    // frame-by-frame. Keep the original credit and label the full timeline.
+    stopSource();session=new AbortController();mode='continuous';
+    const signal=session.signal,img=new Image();
+    img.className='continuous-image';img.alt=label(item)+' · 连续预览';
+    signal.addEventListener('abort',()=>img.removeAttribute('src'),{once:true});
+    notice.textContent='正在尝试直接播放完整录屏…';
+    $('take-source').hidden=false;$('take-source').textContent='重试逐帧录屏';
+    try{
+      img.src=meta.low||meta.url;
+      await waitFor(img,'load',signal,()=>img.complete&&img.naturalWidth>0,4500);
+      checkPlaybackSignal(signal);box.replaceChildren(img);
+      $('viewer-range').textContent='完整录屏 · 连续预览';
+      notice.textContent='正在连续播放完整录屏。点「重试逐帧录屏」可返回单帧查看。';
+    }catch{if(!signal.aborted)showArchive('当前网络未能读取独立录屏，已切换到站内原合集。可点「重试逐帧录屏」再试。');}
   }
   function fail(error){
     if(!item||session?.signal.aborted)return;
+    const failedLocal=mode==='local',meta=failedLocal?local:record;
+    if(!failedLocal&&item.bv){
+      if(meta?.type==='image')continuousImage(meta);
+      else showArchive('独立录屏暂时无法播放，已切换到站内原合集。可点「重试逐帧录屏」再试。');
+      return;
+    }
     stopSource();mode='failed';
     const pane=el('div','stage-message');
-    pane.append(el('span','',error?.message||'这段录屏暂时无法打开'),action('重试录屏','related-button',()=>start(local||record,!!local)));
+    const detail=error?.message;
+    const message=detail&&/[\u3400-\u9fff]/.test(detail)?detail:
+      failedLocal?'浏览器无法读取这段本地录屏。可换一段 MP4 或 WebM。':'录屏未加载成功，请重试。';
+    pane.append(el('span','',message),action('重试录屏','related-button',()=>start(meta,failedLocal)));
     if(item.bv)pane.append(action('打开原合集','related-button',showArchive));
     box.replaceChildren(pane);
     notice.textContent='也可以直接打开本地 MP4 或 WebM。';
   }
-  function waitFor(v,event,signal,ready){
+  function waitFor(v,event,signal,ready,timeout=22000){
     if(signal.aborted)return Promise.reject(new DOMException('Aborted','AbortError'));
     if(ready?.())return Promise.resolve();
     return new Promise((resolve,reject)=>{
@@ -78,31 +119,52 @@ window.motionPlayer=(()=>{
       function done(){cleanup();resolve();}
       function bad(){cleanup();reject(Error('浏览器无法解码这段录屏'));}
       function aborted(){cleanup();reject(new DOMException('Aborted','AbortError'));}
-      const timer=setTimeout(()=>{cleanup();reject(Error('录屏载入超时'));},22000);
+      const timer=setTimeout(()=>{cleanup();reject(Error('录屏载入超时'));},timeout);
       v.addEventListener(event,done,{once:true});v.addEventListener('error',bad,{once:true});signal.addEventListener('abort',aborted,{once:true});
     });
   }
   async function videoSource(meta,isLocal,signal){
     const video=el('video','');
     video.muted=true;video.defaultMuted=true;video.playsInline=true;video.preload='auto';video.disablePictureInPicture=false;
-    if(!isLocal&&/^https:/i.test(meta.url)) video.crossOrigin='anonymous';
     video.setAttribute('aria-label','角色动作录屏');
     let url=meta.mp4&&!video.canPlayType(meta.type)?meta.mp4:meta.url;
     if(!isLocal&&url.startsWith('media/')){
       const response=await fetch(url,{signal});
       if(!response.ok)throw Error('本站录屏暂时没有响应');
-      const body=await response.blob();signal.throwIfAborted();
+      const body=await response.blob();checkPlaybackSignal(signal);
       url=URL.createObjectURL(body);
       signal.addEventListener('abort',()=>URL.revokeObjectURL(url),{once:true});
     }
-    video.src=url;
-    const metadata=waitFor(video,'loadeddata',signal,()=>video.readyState>=2);
-    metadata.catch(()=>{});
     const release=()=>{video.pause();video.removeAttribute('src');video.load();};
     signal.addEventListener('abort',release,{once:true});
+    async function loadVideo(){
+      const remote=!isLocal&&/^https:/i.test(url);
+      if(!remote){video.src=url;await waitFor(video,'loadeddata',signal,()=>video.readyState>=2);return;}
+      const candidates=recordingRoutes(url).map(host=>recordingOnHost(url,host));
+      if(meta.mp4&&!candidates.includes(meta.mp4))candidates.push(meta.mp4);
+      // Native playback and frame seeking do not require canvas access. If
+      // anonymous CORS playback is refused, let the media element try directly.
+      const attempts=candidates.map(src=>({src,cors:true}));
+      attempts.push({src:candidates[0],cors:false});
+      for(const [index,attempt] of attempts.entries()){
+        checkPlaybackSignal(signal);
+        if(index)notice.textContent='正在尝试备用录屏线路…';
+        if(attempt.cors)video.crossOrigin='anonymous';else video.removeAttribute('crossorigin');
+        video.src=attempt.src;
+        try{
+          await waitFor(video,'loadeddata',signal,null,index===attempts.length-1?9000:6500);
+          const host=new URL(attempt.src).hostname;
+          if(recordingHosts.includes(host))lastRecordingHost=host;
+          return;
+        }catch{checkPlaybackSignal(signal);}
+      }
+      throw Error('当前网络未能读取这段独立录屏。');
+    }
+    const metadata=loadVideo();
+    metadata.catch(()=>{});
     let points,duration,indexed;
     if(isLocal){
-      await resource('vendor/file-index.js',true);signal.throwIfAborted();
+      await resource('vendor/file-index.js',true);checkPlaybackSignal(signal);
       indexed=await window.readMotionFile(meta.blob,signal);({points,duration}=indexed);
     }else{
       duration=meta.duration;
@@ -110,10 +172,9 @@ window.motionPlayer=(()=>{
       else{const [n,d]=String(meta.fps).split('/').map(Number);points=Array.from({length:meta.count},(_,i)=>(meta.start||0)+i*(d||1)/n);}
     }
     try{await metadata;}catch(e){
-      signal.throwIfAborted();
+      checkPlaybackSignal(signal);
       if(isLocal){const decoder=await indexed.decoder();if(decoder){release();return decoder;}}
-      if(meta.mp4&&url!==meta.mp4){video.src=meta.mp4;await waitFor(video,'loadeddata',signal,()=>video.readyState>=2);}
-      else throw e;
+      throw e;
     }
     const seekable=video.seekable;
     if(!seekable.length||seekable.end(seekable.length-1)<Math.min(duration*0.5,0.2)||!Number.isFinite(video.duration)){
@@ -123,7 +184,7 @@ window.motionPlayer=(()=>{
       }else{
         const res=await fetch(video.currentSrc||url,{signal,credentials:'omit'});
         if(!res.ok)throw Error('无法读取完整录屏');
-        const bytes=await res.blob();signal.throwIfAborted();const blobURL=URL.createObjectURL(bytes);
+        const bytes=await res.blob();checkPlaybackSignal(signal);const blobURL=URL.createObjectURL(bytes);
         signal.addEventListener('abort',()=>URL.revokeObjectURL(blobURL),{once:true});
         video.src=blobURL;await waitFor(video,'loadeddata',signal,()=>video.readyState>=2);
       }
@@ -163,11 +224,11 @@ window.motionPlayer=(()=>{
     try {
       let track;
       if(meta.type==='image'){
-        await resource('frame-images.js',true);signal.throwIfAborted();
-        track=await window.openMotionAnimation(meta,signal);
+        await resource('frame-images.js',true);checkPlaybackSignal(signal);
+        track=await window.openMotionAnimation(meta,signal,message=>{if(!signal.aborted)notice.textContent=message;});
       }else track=await videoSource(meta,isLocal,signal);
-      signal.throwIfAborted();source=track;trimTimeline(meta);
-      await track.show(first);signal.throwIfAborted();
+      checkPlaybackSignal(signal);source=track;trimTimeline(meta);
+      await track.show(first);checkPlaybackSignal(signal);
       box.replaceChildren(track.element);
       deck.hidden=false;slider.value=String(rate);ui();
       if(track.video){
@@ -256,6 +317,7 @@ window.motionPlayer=(()=>{
   function replay(){
     if(source){halt();const rev=revision;const s=source;paint(first).then(()=>{if(s===source&&rev===revision)play('play');});return true;}
     if(mode==='archive'){archive();return true;}
+    if(mode==='continuous'&&record){continuousImage(record);return true;}
     return false;
   }
   function useLocal(blob,name,save=false){
@@ -296,7 +358,7 @@ window.motionPlayer=(()=>{
   seek.addEventListener('input',()=>manual(Number(seek.value)+first));
   $('frame-loop').onclick=()=>{loop=!loop;ui();};
   slider.onchange=()=>{rate=Number(slider.value);if(playMode==='play')play('play');};
-  $('take-source').onclick=()=>{if(mode==='local'&&record)start(record);else if(mode==='archive')start(local||record,!!local);else showArchive();};
+  $('take-source').onclick=()=>{if((mode==='local'||mode==='continuous')&&record)start(record);else if(mode==='archive'&&archiveReturn)start(archiveReturn,archiveReturn===local);else showArchive();};
   $('local-open').onclick=()=>$('local-file').click();
   $('local-file').onchange=()=>{const f=$('local-file').files[0];if(f)useLocal(f,f.name);$('local-file').value='';};
   $('capture-start').onclick=captureGame;
