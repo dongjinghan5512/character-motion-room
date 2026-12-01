@@ -3,13 +3,20 @@
 const $ = (id) => document.getElementById(id);
 const games = new Map(motionLibrary.games.map((game) => [game.id, game]));
 const albums = new Map(motionLibrary.albums.map((album) => [album.id, album]));
+const channelClips = window.dislyteChannel || [];
+const featuredClips = [...motionLibrary.clips, ...channelClips];
+const heroClip=channelClips.find(clip=>clip.id==='dy-drumstick')||motionLibrary.clips[0];
+for(const clip of channelClips){
+  if(clip.frameSource) motionSources.keys[clip.id]='channel';
+  if(clip.hosted) motionSources.hosted.push(clip.id);
+}
 let albumRows = [];
-const allItems = new Map(motionLibrary.clips.map((item) => [item.id, item]));
+const allItems = new Map(featuredClips.map((item) => [item.id, item]));
 const requests=new Map();
 function resource(url,script=false) {
   if(!requests.has(url)) {
     const job=script ? new Promise((resolve,reject)=>{
-      const s=document.createElement('script');s.src=url+'?v=playback-2';
+      const s=document.createElement('script');s.src=url+'?v=dislyte-1';
       s.onload=resolve;s.onerror=()=>{s.remove();reject(Error('文件加载失败'));};document.head.append(s);
     }) : fetch(url).then(r=>{if(!r.ok) throw Error('文件加载失败');return r.json();});
     requests.set(url,job.catch(e=>{requests.delete(url);throw e;}));
@@ -28,7 +35,7 @@ async function loadAlbums(){
   for(const item of albumRows) allItems.set(item.id,item);
 }
 const otherCuts = new Map(motionLibrary.cutPairs.flatMap(([a,b]) => [[a,b],[b,a]]));
-const nearIds = new Set(motionLibrary.related);
+const nearIds = new Set([...motionLibrary.related,...channelClips.filter(item=>item.near).map(item=>item.id)]);
 const categories = [
   ['全部','全部动作','all',''],
   ['待机','站姿待机','idle','站立 等待 呼吸 idle'],
@@ -39,11 +46,12 @@ const categories = [
   ['步法','走步落脚','steps','走路 脚步 点步 跳步 落脚 walk footwork'],
   ['舞蹈','节拍舞步','dance','舞步 节奏 律动 跳舞 dance'],
   ['表情','表情表演','acting','情绪 神态 个性 演技 表演 emote acting'],
-  ['胜利','胜利收势','victory','庆祝 结尾 定格 胜利 victory celebration']
+  ['胜利','胜利收势','victory','庆祝 结尾 定格 胜利 victory celebration'],
+  ['技能','技能演出','ability','释放 技能 蓄力 变形 ability showcase']
 ];
 const categoryLabels = new Map(categories.map(([key,name]) => [key,name]));
 const categoryTerms = new Map(categories.map(([key,name,slug,words]) => [key,[name,slug,words].join(' ')]));
-const modes = {clips:'精选片段', albums:'合集索引', saved:'我的收藏'};
+const modes = {clips:'精选片段', channel:'众神派对 · 官方频道动作库', albums:'合集索引', saved:'我的收藏'};
 const storageKey = 'motion-room-favorites-v1';
 let favorites = new Set();
 try {
@@ -84,7 +92,7 @@ function queryText(item) {
   const game = games.get(item.g);
   const source=albums.get(item.sourceId);
   const value=[game.game,game.en,game.alias,source?.name,item.title,item.char,item.en,item.note,item.view,
-    ...item.tags,...item.tags.map((tag)=>categoryTerms.get(tag)),'P'+item.p].filter(Boolean).join(' ').toLowerCase();
+    item.channel?.series,item.channel?.title,...item.tags,...item.tags.map((tag)=>categoryTerms.get(tag)),item.p?'P'+item.p:''].filter(Boolean).join(' ').toLowerCase();
   searchIndex.set(item.id,value);
   return value;
 }
@@ -150,7 +158,7 @@ function renderFilters(available) {
   const controls=$('tag-filters');
   const counts=new Map(categories.map(([key])=>[key,0]));
   for (const item of available) for (const tag of item.tags) counts.set(tag, counts.get(tag)+1);
-  controls.replaceChildren(...categories.map(([tag,name]) => {
+  controls.replaceChildren(...categories.filter(([tag])=>tag==='全部'||state.tag===tag||counts.get(tag)||(state.mode!=='channel'&&tag!=='技能')).map(([tag,name]) => {
     const total=tag==='全部'?available.length:counts.get(tag);
     const b=action(name,'',() => {state.tag=tag; applyFilters();});
     b.dataset.tag=tag;
@@ -161,6 +169,9 @@ function renderFilters(available) {
     return b;
   }));
   $('game-filter').value=state.game;
+  $('game-choice').hidden=state.mode==='channel';
+  $('series-choice').hidden=state.mode!=='channel';
+  $('series-filter').value=state.source;
   $('album-choice').hidden=!isAlbum;
   if (isAlbum) {
     const matching=motionLibrary.albums.filter((a)=>state.game==='all'||a.g===state.game);
@@ -168,8 +179,10 @@ function renderFilters(available) {
     select.replaceChildren(new Option('全部合集','all'),...matching.map((a)=>new Option(games.get(a.g).game+' · '+a.name+' ('+a.count+')',a.id)));
     select.value=state.source;
   }
-  $('near-filter').hidden=state.mode!=='clips';
+  $('near-filter').hidden=state.mode!=='clips'&&state.mode!=='channel';
   $('near-filter').setAttribute('aria-pressed',String(state.near));
+  $('direct-filter').hidden=state.mode==='channel'&&channelClips.every(item=>item.frameSource);
+  $('hosted-filter').hidden=state.mode==='channel'&&channelClips.every(item=>item.hosted);
   $('direct-filter').setAttribute('aria-pressed',String(state.direct));
   $('hosted-filter').setAttribute('aria-pressed',String(state.hosted));
   $('reset').hidden=!(state.query || state.game!=='all' || state.source!=='all' || state.tag!=='全部' || state.near || state.direct || state.hosted);
@@ -180,7 +193,8 @@ function playButton(item) {
   const icon=el('i','play-icon');
   icon.setAttribute('aria-hidden','true');
   const direct=motionSources.keys[item.id];
-  btn.append(icon, el('span','',direct ? (motionSources.hosted.includes(item.id)?'本站录屏':'逐帧预览') : (whole(item) ? time(item.l) : range(item))));
+  const preview=direct ? (motionSources.hosted.includes(item.id)?(item.channel?'站内逐帧':'本站录屏'):'逐帧预览') : (item.channel?'原片预览':whole(item)?time(item.l):range(item));
+  btn.append(icon, el('span','',preview));
   if(direct) btn.classList.add('native-btn');
   return btn;
 }
@@ -194,11 +208,13 @@ function makeRow(item) {
     main.append(el('span','part','P'+String(item.p).padStart(2,'0')));
     names.append(el('strong','',item.title),el('small','',game.game+' · '+albums.get(item.sourceId).name+' / '+item.tags.map((tag)=>categoryLabels.get(tag)).join(' · ')));
   } else {
-    const play=el('span','sigil g-'+item.g);
+    const play=el('span',item.thumb?'shot-thumb':'sigil g-'+item.g);
     play.setAttribute('aria-hidden','true');
-    play.append(el('i','play-icon'));
+    if(item.thumb){
+      const thumb=el('img');thumb.src=item.thumb;thumb.alt='';thumb.loading='lazy';thumb.decoding='async';play.append(thumb);
+    }else play.append(el('i','play-icon'));
     main.append(play);
-    names.append(el('strong','',item.char+' · '+item.title),el('small','',game.game+'  /  '+item.en));
+    names.append(el('strong','',item.char+' · '+item.title),el('small','',item.channel?item.en+'  /  '+item.channel.series:game.game+'  /  '+item.en));
   }
   main.append(names);
   row.append(main);
@@ -213,11 +229,11 @@ function makeRow(item) {
   return row;
 }
 function render() {
-  const base = state.mode==='clips' ? motionLibrary.clips : state.mode==='albums' ? albumRows : [...favorites].map((id) => allItems.get(id)).filter(Boolean);
+  const base = state.mode==='clips' ? featuredClips : state.mode==='channel' ? channelClips : state.mode==='albums' ? albumRows : [...favorites].map((id) => allItems.get(id)).filter(Boolean);
   const terms = state.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const available = base.filter((item) => (
     (state.game==='all' || state.game===item.g) &&
-    (state.source==='all' || state.source===item.sourceId) &&
+    (state.source==='all' || state.source===(state.mode==='channel'?item.channel.series:item.sourceId)) &&
     (!state.near || nearIds.has(item.id)) &&
     (!state.direct || !!motionSources.keys[item.id]) &&
     (!state.hosted || motionSources.hosted.includes(item.id)) &&
@@ -225,7 +241,8 @@ function render() {
   ));
   results=state.tag==='全部'?available:available.filter((item)=>item.tags.includes(state.tag));
   $('library-heading').textContent=modes[state.mode];
-  $('scope-note').textContent=state.mode==='clips' ? (state.near?'按雅娜的单侧站姿、手部道具和街头律动挑选。':motionLibrary.clips.length+' 段角色表演。选「可逐帧」拆动作，选「本站录屏」直接看站内托管的片段。') :
+  $('scope-note').textContent=state.mode==='channel' ? channelClips.length+' 段站内录屏。按动作筛选或搜索角色名，打开片段后用 ← → 逐帧查看。' :
+    state.mode==='clips' ? (state.near?'按雅娜的单侧站姿、手部道具和街头律动挑选。':featuredClips.length+' 段角色表演。选「可逐帧」拆动作，选「本站录屏」直接看站内托管的片段。') :
     state.mode==='albums' ? motionLibrary.albums.length+' 组合集与主题选集，共 '+albumRows.length+' 条录像索引。可按动作、游戏或合集筛选。' : '你在这个浏览器里保存的动作和录像。';
   $('saved-count').textContent=favorites.size;
   $('result-summary').textContent=state.mode==='albums' ? results.length+' 条录像' : results.length+' 段动作';
@@ -253,7 +270,7 @@ function mountArchive() {
   frame.allow='autoplay; fullscreen; encrypted-media; picture-in-picture';
   frame.allowFullscreen=true;
   frame.referrerPolicy='strict-origin-when-cross-origin';
-  frame.src=playerURL(current,current.s);
+  frame.src=playerURL(current,current.channel?.biliStart??current.s);
   $('player-box').replaceChildren(frame);
 }
 let viewSequence=0;
@@ -266,7 +283,7 @@ async function mountPlayer() {
   const item=current;
   window.motionPlayer?.close();
   $('frame-deck').hidden=true;
-  $('frame-notice').textContent='';$('license').hidden=true;$('take-source').hidden=true;
+  $('frame-notice').textContent='';$('license').hidden=true;$('take-source').hidden=true;$('channel-source').hidden=true;
   const splash=el('div','stage-message','正在打开录屏…');
   if(item.id==='jeanne'){const poster=el('img','stage-poster');poster.src='jeanne.webp';poster.alt='';splash.prepend(poster);}
   $('player-box').replaceChildren(splash);
@@ -344,21 +361,29 @@ async function shareCurrent() {
     if(current?.id===id) {input.focus();input.select();}
   }
 }
+for(const series of new Set(channelClips.map(item=>item.channel.series))) $('series-filter').append(new Option(series,series));
+$('series-filter').prepend(new Option('全部官方系列','all'));
 for (const game of motionLibrary.games) $('game-filter').append(new Option(game.game,game.id));
 $('game-filter').prepend(new Option('全部游戏','all'));
-$('navigation').addEventListener('click',(event)=>{const button=event.target.closest('[data-mode]'); if(button) selectMode(button.dataset.mode);});
-document.querySelector('.brand').addEventListener('click',(event)=>{event.preventDefault();selectMode('clips',false);window.scrollTo({top:0,behavior:'smooth'});});
+$('navigation').addEventListener('click',(event)=>{
+  const button=event.target.closest('[data-mode]');if(!button)return;
+  const mode=button.dataset.mode;
+  history.replaceState(null,'','#'+(mode==='channel'?'dislyte':mode));selectMode(mode);
+});
+document.querySelector('.brand').addEventListener('click',(event)=>{event.preventDefault();history.replaceState(null,'','#top');selectMode('clips',false);window.scrollTo({top:0,behavior:'smooth'});});
 $('search').addEventListener('input',()=>{state.query=$('search').value;applyFilters();});
 $('game-filter').addEventListener('change',()=>{state.game=$('game-filter').value;state.source='all';applyFilters();});
 $('album-filter').addEventListener('change',()=>{state.source=$('album-filter').value;applyFilters();});
+$('series-filter').addEventListener('change',()=>{state.source=$('series-filter').value;applyFilters();});
 $('near-filter').addEventListener('click',()=>{state.near=!state.near;applyFilters();});
 $('direct-filter').addEventListener('click',()=>{state.direct=!state.direct;if(!state.direct)state.hosted=false;applyFilters();});
 $('hosted-filter').addEventListener('click',()=>{state.hosted=!state.hosted;applyFilters();});
-for (const name of ['pointerenter','focus','touchstart']) $('hero-play').addEventListener(name,()=>{warmPlayer('jeanne').catch(()=>{});},{once:true,passive:true});
+if(heroClip.channel)document.querySelector('.feature-time').textContent=range(heroClip);
+for (const name of ['pointerenter','focus','touchstart']) $('hero-play').addEventListener(name,()=>{warmPlayer(heroClip.id).catch(()=>{});},{once:true,passive:true});
 $('hero-related').addEventListener('click',()=>showRelated());
 $('load-more').addEventListener('click',()=>{state.limit+=24;render();});
 $('reset').addEventListener('click',()=>selectMode(state.mode,false));
-$('hero-play').addEventListener('click',()=>openViewer(motionLibrary.clips[0],motionLibrary.clips));
+$('hero-play').addEventListener('click',()=>openViewer(heroClip,heroClip.channel?channelClips:motionLibrary.clips));
 $('viewer-star').addEventListener('click',()=>toggleFavorite(current));
 $('replay').addEventListener('click',()=>window.motionPlayer?.replay()||mountPlayer());
 $('other-cut').addEventListener('click',switchCut);
@@ -371,6 +396,13 @@ $('viewer').addEventListener('close',()=>{if($('viewer').open)return;++viewSeque
 document.addEventListener('keydown',(event)=>{if(event.key==='/' && !event.ctrlKey && !event.altKey && !event.metaKey && !$('viewer').open && !['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName)){event.preventDefault();$('search').focus();}});
 async function followLink() {
   const [kind,key]=location.hash.slice(1).split('/');
+  if(kind==='dislyte'){
+    await selectMode('channel',false);
+    const tag=categories.find(([, ,slug])=>slug===key);
+    if(tag){state.tag=tag[0];applyFilters();}
+    return;
+  }
+  if(['clips','albums','saved','top'].includes(kind)){await selectMode(kind==='top'?'clips':kind,false);return;}
   if(kind==='native'||kind==='hosted'){
     selectMode('clips',false);state.direct=kind==='native';state.hosted=kind==='hosted';applyFilters();$('library').scrollIntoView();return;
   }
@@ -385,7 +417,8 @@ async function followLink() {
   if(kind==='clip' && key?.startsWith('album-') && !allItems.has(key)) {try{await loadAlbums();}catch{return;}if(location.hash!=='#clip/'+key)return;}
   if (kind==='clip' && allItems.has(key)) {
     const item=allItems.get(key);
-    openViewer(item,item.album?albumRows:motionLibrary.clips);
+    if(item.channel)await selectMode('channel',false);
+    openViewer(item,item.album?albumRows:item.channel?channelClips:featuredClips);
   }
 }
 selectMode('clips',false);

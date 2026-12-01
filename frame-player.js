@@ -47,6 +47,12 @@ window.motionPlayer=(()=>{
   function stopSource(){
     halt();++drawSequence;session?.abort();session=null;
     source=null;deck.hidden=true;
+    box.classList.remove('vertical-shot');
+  }
+  function channelButton(){
+    const button=$('channel-source');
+    button.hidden=!item?.channel?.yt||(mode==='channel'&&!record);
+    button.textContent=mode==='channel'?'返回逐帧片段':'播放官方原片';
   }
   function stopCapture(){
     ++pendingCapture;
@@ -59,6 +65,7 @@ window.motionPlayer=(()=>{
     stopCapture();stopSource();
     if(local)URL.revokeObjectURL(local.url);
     item=null;record=null;local=null;archiveReturn=null;mode='';notice.textContent='';
+    channelButton();
     $('capture-save').hidden=true;$('capture-save').removeAttribute('href');
     $('local-file').value='';
   }
@@ -70,11 +77,35 @@ window.motionPlayer=(()=>{
   function showArchive(reason=''){
     if(!item?.bv)return;
     stopSource();mode='archive';archive();
-    $('viewer-range').textContent='原合集 '+range(item);$('viewer-note').textContent=item.note;$('viewer-title').textContent=label(item);
-    sourceCredit(item.by+' · 哔哩哔哩 P'+item.p,'https://www.bilibili.com/video/'+item.bv+'/?p='+item.p+'&t='+item.s);
+    const start=item.channel?.biliStart??item.s;
+    $('viewer-range').textContent=item.channel?'国内版起点 '+time(start):'原合集 '+range(item);$('viewer-note').textContent=item.note;$('viewer-title').textContent=label(item);
+    sourceCredit((item.channel?.biliBy||item.by)+' · 哔哩哔哩 P'+item.p,'https://www.bilibili.com/video/'+item.bv+'/?p='+item.p+'&t='+start);
+    channelButton();
     archiveReturn=reason?record:(local||record);
     $('take-source').hidden=!archiveReturn;$('take-source').textContent=reason?'重试逐帧录屏':local?'返回本地录屏':'返回逐帧录屏';
     notice.textContent=reason||'原合集使用平台播放器。打开自己的录屏后，可以在这里逐帧查看。';
+  }
+  async function showChannel(reason=''){
+    if(!item?.channel?.yt)return;
+    stopSource();session=new AbortController();mode='channel';channelButton();
+    const signal=session.signal,clip=item;
+    $('take-source').hidden=!clip.bv;$('take-source').textContent='切换国内版';
+    $('viewer-title').textContent=label(clip);$('viewer-note').textContent=clip.note;
+    $('viewer-range').textContent='官方原片 '+range(clip);
+    sourceCredit('Dislyte 官方频道 · '+clip.channel.title,'https://www.youtube.com/watch?v='+clip.channel.yt+'&t='+Math.floor(clip.s)+'s');
+    box.replaceChildren(el('div','stage-message','正在连接官方播放器…'));
+    notice.textContent=reason||'官方原片可在播放器内调整速度。';
+    try{
+      await resource('channel-player.js',true);checkPlaybackSignal(signal);
+      window.openChannelShot(clip,box,signal,message=>{if(!signal.aborted)notice.textContent=message;},()=>{
+        if(signal.aborted)return;
+        if(clip.bv)showArchive('官方播放器连接失败，已切换到同一角色短片的国内版。');
+        else{
+          box.replaceChildren(el('div','stage-message','当前网络无法连接官方播放器。'));
+          notice.textContent=record?'点「返回逐帧片段」可继续看站内录像。':'可点「从起点重看」重新连接官方播放器。';
+        }
+      });
+    }catch{if(!signal.aborted){if(clip.bv)showArchive();else notice.textContent='播放器未载入，可点「从起点重看」重试。';}}
   }
   async function continuousImage(meta){
     // An image can still play in browsers which cannot decode the source
@@ -101,6 +132,7 @@ window.motionPlayer=(()=>{
       else showArchive('独立录屏暂时无法播放，已切换到站内原合集。可点「重试逐帧录屏」再试。');
       return;
     }
+    if(!failedLocal&&item.channel?.yt){showChannel('逐帧片段暂时无法读取，正在连接官方原片。');return;}
     stopSource();mode='failed';
     const pane=el('div','stage-message');
     const detail=error?.message;
@@ -128,17 +160,25 @@ window.motionPlayer=(()=>{
     video.muted=true;video.defaultMuted=true;video.playsInline=true;video.preload='auto';video.disablePictureInPicture=false;
     video.setAttribute('aria-label','角色动作录屏');
     let url=meta.mp4&&!video.canPlayType(meta.type)?meta.mp4:meta.url;
-    if(!isLocal&&url.startsWith('media/')){
-      const response=await fetch(url,{signal});
+    const hosted=!isLocal&&url.startsWith('media/');
+    async function blobSource(src){
+      const response=await fetch(src,{signal});
       if(!response.ok)throw Error('本站录屏暂时没有响应');
       const body=await response.blob();checkPlaybackSignal(signal);
-      url=URL.createObjectURL(body);
-      signal.addEventListener('abort',()=>URL.revokeObjectURL(url),{once:true});
+      const result=URL.createObjectURL(body);
+      signal.addEventListener('abort',()=>URL.revokeObjectURL(result),{once:true});
+      return result;
     }
+    if(hosted&&!meta.progressive)url=await blobSource(url);
     const release=()=>{video.pause();video.removeAttribute('src');video.load();};
     signal.addEventListener('abort',release,{once:true});
     async function loadVideo(){
       const remote=!isLocal&&/^https:/i.test(url);
+      if(hosted&&meta.progressive){
+        video.src=url;
+        try{await waitFor(video,'loadeddata',signal,()=>video.readyState>=2,8500);return;}
+        catch{checkPlaybackSignal(signal);url=await blobSource(url);}
+      }
       if(!remote){video.src=url;await waitFor(video,'loadeddata',signal,()=>video.readyState>=2);return;}
       const candidates=recordingRoutes(url).map(host=>recordingOnHost(url,host));
       if(meta.mp4&&!candidates.includes(meta.mp4))candidates.push(meta.mp4);
@@ -207,15 +247,17 @@ window.motionPlayer=(()=>{
     last=meta.window?indexAt(meta.window[1]-0.00001,pts):pts.length-1;
     last=clamp(last,first,pts.length-1);frame=first;
     seek.max=String(last-first);
-    $('viewer-range').textContent=(mode==='local'?'本地录屏 ':'录屏区间 ')+time(pts[first])+'–'+time(pts[last+1]??source.duration);
+    $('viewer-range').textContent=item.channel&&mode==='native'?'官方原片 '+range(item)+' · 本段 '+(source.duration-pts[first]).toFixed(2)+' 秒':
+      (mode==='local'?'本地录屏 ':'录屏区间 ')+time(pts[first])+'–'+time(pts[last+1]??source.duration);
   }
   async function start(meta,isLocal=false){
     if(!meta)return;
     stopSource();session=new AbortController();
     const signal=session.signal;mode=isLocal?'local':'native';
+    channelButton();
     notice.textContent='';
     $('take-source').hidden=isLocal?(!record&&!item.bv):!item.bv;
-    $('take-source').textContent=isLocal?(record?'返回游戏录屏':'返回原合集'):'查看原合集';
+    $('take-source').textContent=isLocal?(record?'返回游戏录屏':'返回原合集'):(item.channel?'切换国内版':'查看原合集');
     const splash=el('div','stage-message','正在读取录屏…');
     if(meta.poster||item.id==='jeanne'){const img=el('img','stage-poster');img.alt='';img.src=meta.poster||'jeanne.webp';splash.prepend(img);}
     box.replaceChildren(splash);
@@ -229,6 +271,7 @@ window.motionPlayer=(()=>{
       }else track=await videoSource(meta,isLocal,signal);
       checkPlaybackSignal(signal);source=track;trimTimeline(meta);
       await track.show(first);checkPlaybackSignal(signal);
+      if(track.video)box.classList.toggle('vertical-shot',track.video.videoHeight>track.video.videoWidth);
       box.replaceChildren(track.element);
       deck.hidden=false;slider.value=String(rate);ui();
       if(track.video){
@@ -243,7 +286,7 @@ window.motionPlayer=(()=>{
   }
   function open(next,meta,archiveFn){
     close();item=next;record=meta;archive=archiveFn;
-    if(record)start(record);else showArchive();
+    if(record)start(record);else if(item.channel?.yt)showChannel();else showArchive();
   }
   async function paint(i){
     const s=source,seq=++drawSequence,signal=session.signal;
@@ -317,6 +360,7 @@ window.motionPlayer=(()=>{
   function replay(){
     if(source){halt();const rev=revision;const s=source;paint(first).then(()=>{if(s===source&&rev===revision)play('play');});return true;}
     if(mode==='archive'){archive();return true;}
+    if(mode==='channel'){showChannel();return true;}
     if(mode==='continuous'&&record){continuousImage(record);return true;}
     return false;
   }
@@ -359,6 +403,7 @@ window.motionPlayer=(()=>{
   $('frame-loop').onclick=()=>{loop=!loop;ui();};
   slider.onchange=()=>{rate=Number(slider.value);if(playMode==='play')play('play');};
   $('take-source').onclick=()=>{if((mode==='local'||mode==='continuous')&&record)start(record);else if(mode==='archive'&&archiveReturn)start(archiveReturn,archiveReturn===local);else showArchive();};
+  $('channel-source').onclick=()=>{if(mode==='channel'&&record)start(record);else showChannel();};
   $('local-open').onclick=()=>$('local-file').click();
   $('local-file').onchange=()=>{const f=$('local-file').files[0];if(f)useLocal(f,f.name);$('local-file').value='';};
   $('capture-start').onclick=captureGame;

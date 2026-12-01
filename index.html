@@ -7,11 +7,12 @@
   <meta name="description" content="现代风格化角色的动作参考。按角色、道具和表演类型，在同一页预览待机与亮相。">
   <title>角色动作参考室</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='8' fill='%23ff826f'/%3E%3Cpath d='m9 28 7-16h5l-7 16zm9 0 7-16h5l-7 16z' fill='%23211d1d'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="style.css?v=playback-2">
+  <link rel="stylesheet" href="style.css?v=dislyte-1">
   <link rel="preconnect" href="https://static.wikia.nocookie.net" crossorigin>
   <script src="direct-keys.js" defer></script>
   <script src="data.js" defer></script>
-  <script src="app.js?v=playback-2" defer></script>
+  <script src="dislyte-channel.js?v=1" defer></script>
+  <script src="app.js?v=dislyte-1" defer></script>
 </head>
 <body>
 <a href="#library" class="skip">跳到参考库</a>
@@ -19,6 +20,7 @@
   <a class="brand" href="#top" aria-label="角色动作参考室首页"><i class="brand-mark" aria-hidden="true"></i><span>角色动作参考室</span></a>
   <nav aria-label="参考库导航" id="navigation">
     <button type="button" data-mode="clips" class="active" aria-current="page">精选片段</button>
+    <button type="button" data-mode="channel">众神派对</button>
     <button type="button" data-mode="albums">合集索引</button>
     <button type="button" data-mode="saved">收藏<span id="saved-count" class="nav-count">0</span></button>
   </nav>
@@ -49,6 +51,7 @@
     <div class="source-filters">
       <label class="choice" id="game-choice"><span class="sr">筛选游戏</span><select id="game-filter"></select></label>
       <label class="choice" id="album-choice" hidden><span class="sr">筛选合集</span><select id="album-filter"></select></label>
+      <label class="choice" id="series-choice" hidden><span class="sr">筛选官方系列</span><select id="series-filter"></select></label>
       <button type="button" class="near-filter" id="near-filter" aria-pressed="false">和雅娜相近</button>
       <button type="button" class="near-filter" id="direct-filter" aria-pressed="false">可逐帧</button>
       <button type="button" class="near-filter" id="hosted-filter" aria-pressed="false">本站录屏</button>
@@ -75,7 +78,7 @@
     <p id="viewer-note"></p>
     <div class="transport"><button type="button" id="replay"><span aria-hidden="true">↻</span> 从起点重看</button><button type="button" id="previous">上一段</button><button type="button" id="next">下一段</button><button type="button" id="other-cut" hidden>看另一版录像</button><button type="button" id="share-clip">复制片段链接</button></div>
     <input id="share-fallback" aria-label="片段公开链接" readonly hidden>
-    <div class="capture-tools"><button type="button" id="take-source" hidden></button><button type="button" id="local-open">打开本地录屏</button><button type="button" id="capture-start" hidden>录制游戏窗口</button><button type="button" id="capture-stop" hidden>停止并逐帧查看</button><a id="capture-save" hidden download="动作参考.webm">保存这段录屏</a><input id="local-file" type="file" accept="video/*,.mkv,.mov" hidden></div>
+    <div class="capture-tools"><button type="button" id="take-source" hidden></button><button type="button" id="channel-source" hidden>播放官方原片</button><button type="button" id="local-open">打开本地录屏</button><button type="button" id="capture-start" hidden>录制游戏窗口</button><button type="button" id="capture-stop" hidden>停止并逐帧查看</button><a id="capture-save" hidden download="动作参考.webm">保存这段录屏</a><input id="local-file" type="file" accept="video/*,.mkv,.mov" hidden></div>
     <p id="frame-notice" class="frame-notice" role="status"></p>
     <div class="credit"><span id="viewer-credit"></span><span><a id="license" target="_blank" rel="noopener noreferrer" hidden>素材许可</a> <a id="source" target="_blank" rel="noopener noreferrer">原视频出处</a></span></div>
   </div>
